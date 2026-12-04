@@ -12,6 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sanitizeAlerts } from '../lib/alerts.mjs';
+import { request, requestError, retrying } from '../lib/retry.mjs';
 
 export const LABEL = 'rmf-alert';
 const KEY_LINE = /^rmf-alert-key: ([a-z][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)?)$/m;
@@ -54,13 +55,19 @@ export function reconcilePlan(open, wanted, { only = null, except = null } = {})
   return actions;
 }
 
-/** The GitHub REST API for one repository, through fetch, with the job's token. */
-export function githubApi({ token, repository, fetchImpl = fetch }) {
+/**
+ * The GitHub REST API for one repository, through fetch, with the job's token. A read, an edit and
+ * a close retry a transient failure; a create is sent once, since a lost answer can hide an issue
+ * that was made (22.11, amendment 4).
+ */
+export function githubApi({ token, repository, fetchImpl = fetch, sleep }) {
   const base = `https://api.github.com/repos/${repository}`;
   const call = async (method, path, body) => {
-    const r = await fetchImpl(`${base}${path}`, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance issue delivery' }, body: body ? JSON.stringify(body) : undefined });
-    if (!r.ok) throw new Error(`GitHub API ${method} ${path.split('?')[0]} answered ${r.status}`);
-    return r.status === 204 ? null : r.json();
+    const init = { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance issue delivery' }, body: body ? JSON.stringify(body) : undefined };
+    const once = () => request(fetchImpl, `${base}${path}`, init, (r) => r.json());
+    const r = method === 'POST' ? await once() : await retrying(once, { sleep });
+    if (!r.ok) throw requestError(`GitHub API ${method} ${path.split('?')[0]}`, r);
+    return r.body;
   };
   return {
     async listOpen() {

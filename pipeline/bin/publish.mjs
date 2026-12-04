@@ -16,6 +16,7 @@ import { ownV2Refusal, publicationWindow } from '../lib/publish-store.mjs';
 import { artifactSummary, fixPost, nextLog, nothingToPublish, releaseAssets, releaseTag, sameDataset, verifiedPairs } from '../lib/publication.mjs';
 import { currentText } from '../lib/site-build.mjs';
 import { reconcilePlan } from './issues.mjs';
+import { RETRY_WAITS, pause, request, requestError, retrying } from '../lib/retry.mjs';
 
 export const OWN_KEYS = new Set(['publish-failed', 'publication-verify-failed']);
 
@@ -106,18 +107,66 @@ export const releaseBody = (info) => [
   ...(isCompatDataset(info.dataset) ? [COMPAT_LINE] : []),
 ].join('\n');
 
+/** The four release assets, in the order the release job attaches them (22.4). */
+export const RELEASE_ASSETS = ['SHA256SUMS', 'artifact.tar.gz', 'deployments.json', 'manifest.json'];
+
+/**
+ * One try of the release job: when a published release already carries the tag, an earlier try
+ * published it and lost the answer, and it must hold exactly the four assets with their byte sizes
+ * (22.11); else stale `data-*` drafts (an earlier try's included) are deleted, then a draft with
+ * exactly the four assets is made and published.
+ */
+async function releaseTry({ api, info, assets }) {
+  const listed = await api.listReleases();
+  const made = listed.find((r) => !r.draft && r.tag_name === info.tag);
+  if (made) {
+    const want = RELEASE_ASSETS.map((n) => `${n} ${Buffer.byteLength(assets[n])}`).sort().join(', ');
+    const got = (made.assets ?? []).map((a) => `${a.name} ${a.size}`).sort().join(', ');
+    if (got !== want) throw new Error(`the release ${info.tag} is already published, with the assets ${got || 'none'} instead of ${want}`);
+    return { id: made.id, tag: info.tag, already: true };
+  }
+  for (const r of listed) if (r.draft && /^data-/.test(r.tag_name)) await api.deleteRelease(r.id);
+  const draft = await api.createDraft({ tag: info.tag, name: info.tag, body: releaseBody(info) });
+  for (const name of RELEASE_ASSETS) await api.uploadAsset(draft.id, name, assets[name]);
+  await api.publish(draft.id);
+  return { id: draft.id, tag: info.tag, already: false };
+}
+
 /**
  * The release job (22.6 job 2): stale `data-*` drafts deleted, then a draft with exactly the
- * four assets, then published (release immutability makes it unchangeable, 22.4). `api`: {
- * listReleases, deleteRelease(id), createDraft({ tag, name, body }), uploadAsset(id, name, bytes), publish(id) }.
+ * four assets, then published (release immutability makes it unchangeable, 22.4). A transient
+ * failure (an Error marked `transient`) repeats the whole try after each of `retryWaits` (22.11,
+ * amendment 4); any other failure ends the job. `api`: { listReleases (every page),
+ * deleteRelease(id), createDraft({ tag, name, body }), uploadAsset(id, name, bytes), publish(id) }.
  */
-export async function release({ api, info, assets }) {
-  for (const r of await api.listReleases()) if (r.draft && /^data-/.test(r.tag_name)) await api.deleteRelease(r.id);
-  const draft = await api.createDraft({ tag: info.tag, name: info.tag, body: releaseBody(info) });
-  for (const name of ['SHA256SUMS', 'artifact.tar.gz', 'deployments.json', 'manifest.json']) await api.uploadAsset(draft.id, name, assets[name]);
-  await api.publish(draft.id);
-  return { id: draft.id, tag: info.tag };
+export async function release({ api, info, assets, sleep = pause, retryWaits = RETRY_WAITS, log = () => {} }) {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await releaseTry({ api, info, assets });
+    } catch (e) {
+      if (e?.transient !== true || tries >= retryWaits.length) throw e;
+      log(`publish release: ${e.message}; the release job tries again in ${retryWaits[tries]} s (22.11)`);
+      await sleep(retryWaits[tries]);
+    }
+  }
 }
+
+/**
+ * A GitHub REST API call of the publication jobs, with the job's token: a read (GET) or a delete
+ * retries a transient failure, and a delete answered 404 after a retry has done its work; a create,
+ * an upload, a publish or a dispatch is sent once (22.11, amendment 4). Throws a requestError,
+ * marked `transient` when the last failure was. Returns the JSON body, or null for a 204.
+ */
+export const githubCall = ({ token, repo, fetchImpl = fetch, sleep }) => async (method, url, body, extra = {}) => {
+  const target = url.startsWith('https://') ? url : `https://api.github.com/repos/${repo}${url}`;
+  const init = { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance publication', ...(body && !(body instanceof Buffer) ? { 'Content-Type': 'application/json' } : {}), ...extra }, body: body instanceof Buffer ? body : body ? JSON.stringify(body) : undefined };
+  const once = () => request(fetchImpl, target, init, (r) => r.json());
+  const repeatable = method === 'GET' || method === 'DELETE';
+  const r = repeatable ? await retrying(once, { sleep }) : await once();
+  if (method === 'DELETE' && r.retries > 0 && r.status === 404) return null;
+  if (!r.ok) throw requestError(`GitHub API ${method} ${url.split('?')[0].replace(/^https:\/\/[^/]+/, '')}`, r);
+  return r.body;
+};
 
 /** The inputs of the Finance `pages.yml` dispatch (22.6 job 3, 22.8). */
 export const dispatchInputs = (info) => ({ mode: 'data', tag: info.tag, snapshot: info.dataset.snapshot, manifest_sha256: info.dataset.manifest_sha256, site_commit: info.site_commit, expected_current: info.expected_current, dry_run: 'false' });
@@ -263,26 +312,26 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const env = process.env;
     const outcome = existsSync(join(out, 'outcome.json')) ? JSON.parse(readFileSync(join(out, 'outcome.json'), 'utf8')) : null;
     const info = existsSync(join(out, 'release.json')) ? JSON.parse(readFileSync(join(out, 'release.json'), 'utf8')) : null;
-    const gh = (token, repo) => {
-      const call = async (method, url, body, extra = {}) => {
-        const r = await fetch(url.startsWith('https://') ? url : `https://api.github.com/repos/${repo}${url}`, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance publication', ...(body && !(body instanceof Buffer) ? { 'Content-Type': 'application/json' } : {}), ...extra }, body: body instanceof Buffer ? body : body ? JSON.stringify(body) : undefined });
-        if (!r.ok) throw new Error(`GitHub API ${method} ${url.split('?')[0].replace(/^https:\/\/[^/]+/, '')} answered ${r.status}`);
-        return r.status === 204 ? null : r.json();
-      };
-      return call;
-    };
+    const gh = (token, repo) => githubCall({ token, repo });
     if (job === 'release') {
       if (!info) fail('no assembled release');
       const call = gh(env.GITHUB_TOKEN, env.GITHUB_REPOSITORY);
-      const assets = Object.fromEntries(['SHA256SUMS', 'artifact.tar.gz', 'deployments.json', 'manifest.json'].map((n_) => [n_, readFileSync(join(out, 'assets', n_))]));
-      const r = await release({ info, assets, api: {
-        listReleases: () => call('GET', '/releases?per_page=100'),
+      const assets = Object.fromEntries(RELEASE_ASSETS.map((n_) => [n_, readFileSync(join(out, 'assets', n_))]));
+      const r = await release({ info, assets, log: console.log, api: {
+        listReleases: async () => {
+          const all = [];
+          for (let page = 1; ; page += 1) {
+            const batch = await call('GET', `/releases?per_page=100&page=${page}`);
+            all.push(...batch);
+            if (batch.length < 100) return all;
+          }
+        },
         deleteRelease: (id) => call('DELETE', `/releases/${id}`),
         createDraft: ({ tag, name, body }) => call('POST', '/releases', { tag_name: tag, name, body, draft: true, target_commitish: 'main' }),
         uploadAsset: (id, name, bytes) => call('POST', `https://uploads.github.com/repos/${env.GITHUB_REPOSITORY}/releases/${id}/assets?name=${encodeURIComponent(name)}`, bytes, { 'Content-Type': 'application/octet-stream' }),
         publish: (id) => call('PATCH', `/releases/${id}`, { draft: false }),
       } });
-      console.log(`publish release: ${r.tag} published`);
+      console.log(`publish release: ${r.tag} ${r.already ? 'was already published by an earlier try' : 'published'}`);
       process.exit(0);
     }
     if (job === 'dispatch') {

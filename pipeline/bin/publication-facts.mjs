@@ -13,21 +13,24 @@
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { newestRelease, ownLogProblem } from '../lib/publication.mjs';
+import { readRetrying } from '../lib/retry.mjs';
 
 const TAG = /^data-(\d{8}T\d{6}Z)-(\d+)-(\d+)$/;
 
-/** Reads the facts; returns { newestLog: null, newestRun: null } when no `data-*` release exists. Throws on a refused read. */
-export async function readCollectFacts({ token, repository, siteRepository, fetchImpl = fetch }) {
+/**
+ * Reads the facts; returns { newestLog: null, newestRun: null } when no `data-*` release exists.
+ * Each read retries a transient failure (22.11, amendment 4); throws on a refused read.
+ */
+export async function readCollectFacts({ token, repository, siteRepository, fetchImpl = fetch, sleep }) {
   const headers = (accept) => ({ Authorization: `Bearer ${token}`, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance collection' });
-  const get = async (url, accept = 'application/vnd.github+json') => {
-    const r = await fetchImpl(url, { headers: headers(accept) });
-    if (!r.ok) throw new Error(`GitHub API GET ${url.replace(/^https:\/\/api\.github\.com/, '').split('?')[0]} answered ${r.status}`);
-    return r;
-  };
+  const get = (url, accept = 'application/vnd.github+json', read = (r) => r.json()) => readRetrying({
+    fetchImpl, url, init: { headers: headers(accept) }, read, sleep,
+    what: `GitHub API GET ${url.replace(/^https:\/\/api\.github\.com/, '').split('?')[0]}`,
+  });
   const api = (repo) => `https://api.github.com/repos/${repo}`;
   const releases = [];
   for (let page = 1; ; page += 1) {
-    const batch = await (await get(`${api(repository)}/releases?per_page=100&page=${page}`)).json();
+    const batch = await get(`${api(repository)}/releases?per_page=100&page=${page}`);
     releases.push(...batch);
     if (batch.length < 100) break;
   }
@@ -37,15 +40,15 @@ export async function readCollectFacts({ token, repository, siteRepository, fetc
   if (!newest) return { newestLog: null, newestRun: null };
   const logAsset = newest.assets.find((a) => a.name === 'deployments.json');
   if (!logAsset) throw new Error(`the release ${newest.tag_name} has no deployments.json`);
-  const newestLog = JSON.parse(Buffer.from(await (await get(logAsset.url, 'application/octet-stream')).arrayBuffer()).toString('utf8'));
+  const newestLog = JSON.parse(Buffer.from(await get(logAsset.url, 'application/octet-stream', (r) => r.arrayBuffer())).toString('utf8'));
   const own = ownLogProblem(newest.tag_name, newestLog);
   if (own) throw new Error(own);
   const runId = TAG.exec(newest.tag_name)[2];
-  const run = await (await get(`${api(repository)}/actions/runs/${runId}`)).json();
+  const run = await get(`${api(repository)}/actions/runs/${runId}`);
   if (run.status !== 'completed') return { newestLog, newestRun: { completed: false } };
-  const jobs = (await (await get(`${api(repository)}/actions/runs/${runId}/jobs?per_page=100`)).json()).jobs ?? [];
+  const jobs = (await get(`${api(repository)}/actions/runs/${runId}/jobs?per_page=100`)).jobs ?? [];
   const verify = jobs.find((j) => j.name === 'verify');
-  const siteRuns = (await (await get(`${api(siteRepository)}/actions/workflows/pages.yml/runs?per_page=100`)).json()).workflow_runs ?? [];
+  const siteRuns = (await get(`${api(siteRepository)}/actions/workflows/pages.yml/runs?per_page=100`)).workflow_runs ?? [];
   const site = siteRuns.find((r) => typeof r.display_title === 'string' && r.display_title.startsWith('pages data ') && r.display_title.endsWith(` ${newest.tag_name}`));
   return { newestLog, newestRun: { completed: true, siteConclusion: site?.status === 'completed' ? site.conclusion : null, verifyConclusion: verify?.conclusion ?? null } };
 }

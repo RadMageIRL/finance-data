@@ -114,7 +114,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "commit=$(gh api "repos/${SITE_REPOSITORY}/commits/main" --jq .sha)" >> "$GITHUB_OUTPUT"
+          # A failed read fails this step; it never becomes an empty site commit (22.11).
+          commit="$(gh api "repos/${SITE_REPOSITORY}/commits/main" --jq .sha)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           name="$(gh api "repos/${SITE_REPOSITORY}/actions/workflows/pages.yml/runs?per_page=100" --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and (.display_title | startswith("pages ")))][0].display_title // ""')"
           set -- $name
           if [ -n "$name" ] && [ "${3:-none}" != "none" ]; then echo "deployed=$3:$4" >> "$GITHUB_OUTPUT"; else echo "deployed=none" >> "$GITHUB_OUTPUT"; fi

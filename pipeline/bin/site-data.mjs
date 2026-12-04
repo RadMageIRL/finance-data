@@ -15,20 +15,18 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sha256Hex } from '../lib/canonical.mjs';
 import { checkRelease, currentText, deployRefusal, deployedState, inputRefusal } from '../lib/site-build.mjs';
+import { readRetrying } from '../lib/retry.mjs';
 
 const ASSETS = ['SHA256SUMS', 'artifact.tar.gz', 'deployments.json', 'manifest.json'];
 
 /**
  * The completed site runs, oldest first, as deployedState takes them: { name, conclusion, deployed }.
  * `deployed` is true when the run's `deploy` job concluded `success` (it ran and was not skipped).
+ * Each read retries a transient failure (22.11, amendment 4); a read that still fails throws.
  */
-export async function siteRuns({ token, siteRepository, fetchImpl = fetch, limit = 30 }) {
+export async function siteRuns({ token, siteRepository, fetchImpl = fetch, limit = 30, sleep }) {
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance site build' };
-  const get = async (path) => {
-    const r = await fetchImpl(`https://api.github.com/repos/${siteRepository}${path}`, { headers });
-    if (!r.ok) throw new Error(`GitHub API GET ${path.split('?')[0]} answered ${r.status}`);
-    return r.json();
-  };
+  const get = (path) => readRetrying({ fetchImpl, url: `https://api.github.com/repos/${siteRepository}${path}`, init: { headers }, sleep, what: `GitHub API GET ${path.split('?')[0]}` });
   const runs = ((await get('/actions/workflows/pages.yml/runs?status=completed&per_page=50')).workflow_runs ?? []).filter((r) => typeof r.display_title === 'string' && r.display_title.startsWith('pages ')).slice(0, limit);
   const out = [];
   for (const r of runs) {
@@ -42,13 +40,15 @@ export async function siteRuns({ token, siteRepository, fetchImpl = fetch, limit
   return out.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
 }
 
-/** Downloads a public release's four assets without authentication into `dir`. */
-export async function downloadRelease({ releaseRepository, tag, dir, fetchImpl = fetch }) {
+/** Downloads a public release's four assets without authentication into `dir`, each retrying a transient failure (22.11). */
+export async function downloadRelease({ releaseRepository, tag, dir, fetchImpl = fetch, sleep }) {
   mkdirSync(dir, { recursive: true });
   for (const n of ASSETS) {
-    const r = await fetchImpl(`https://github.com/${releaseRepository}/releases/download/${tag}/${n}`, { headers: { 'User-Agent': 'RadMage Finance site build' } });
-    if (!r.ok) throw new Error(`release asset ${n} of ${tag} answered ${r.status}`);
-    writeFileSync(join(dir, n), Buffer.from(await r.arrayBuffer()));
+    const bytes = await readRetrying({
+      fetchImpl, url: `https://github.com/${releaseRepository}/releases/download/${tag}/${n}`, init: { headers: { 'User-Agent': 'RadMage Finance site build' } },
+      read: async (r) => Buffer.from(await r.arrayBuffer()), sleep, what: `release asset ${n} of ${tag}`,
+    });
+    writeFileSync(join(dir, n), bytes);
   }
 }
 

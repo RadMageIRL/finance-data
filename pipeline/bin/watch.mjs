@@ -14,6 +14,7 @@ import { runFacts } from '../lib/run-facts.mjs';
 import { scheduleHealth } from '../lib/schedule-health.mjs';
 import { applyPlan, githubApi, reconcilePlan } from './issues.mjs';
 import { newestRelease, releaseHistoryProblems } from '../lib/publication.mjs';
+import { readRetrying, request, retrying } from '../lib/retry.mjs';
 
 /** The findings of 14.3 that need no manifest (21.9). */
 export const RUN_KEYS = ['consecutive-failures', 'inactivity', 'scheduled-run-gap', 'workflow-disabled'];
@@ -26,14 +27,13 @@ export const WATCH_KEYS = [...RUN_KEYS, ...MANIFEST_KEYS, HISTORY_KEY];
 /** The public data address (22.1). */
 export const PUBLIC_BASE = 'https://radmagelabs.com/finance/data/econ/';
 
-/** Reads the facts of 21.9 through the GitHub REST API; any refused read throws. */
-export async function readFacts({ token, repository, now, fetchImpl = fetch }) {
+/** Reads the facts of 21.9 through the GitHub REST API, retrying a transient failure (22.11); any refused read throws. */
+export async function readFacts({ token, repository, now, fetchImpl = fetch, sleep }) {
   const base = `https://api.github.com/repos/${repository}`;
-  const get = async (path) => {
-    const r = await fetchImpl(`${base}${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance watcher' } });
-    if (!r.ok) throw new Error(`GitHub API GET ${path.split('?')[0] || '/'} answered ${r.status}`);
-    return r.json();
-  };
+  const get = (path) => readRetrying({
+    fetchImpl, url: `${base}${path}`, sleep, what: `GitHub API GET ${path.split('?')[0] || '/'}`,
+    init: { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance watcher' } },
+  });
   const workflow = await get('/actions/workflows/collect.yml');
   const runs = await get('/actions/workflows/collect.yml/runs?per_page=30');
   const repo = await get('');
@@ -44,16 +44,15 @@ export async function readFacts({ token, repository, now, fetchImpl = fetch }) {
 /**
  * The release and public facts of 21.9 (v0.8): every published `data-*` release with its asset
  * names and log, the newest release's four assets, the public manifest and deployed log (null
- * when they cannot be read). Returns null when no `data-*` release exists. Any refused GitHub read throws.
+ * when they cannot be read). Returns null when no `data-*` release exists. Every read retries a
+ * transient failure (22.11, amendment 4); any refused GitHub read throws.
  */
-export async function readPublicationFacts({ token, repository, fetchImpl = fetch, publicBase = PUBLIC_BASE }) {
+export async function readPublicationFacts({ token, repository, fetchImpl = fetch, publicBase = PUBLIC_BASE, sleep }) {
   const api = `https://api.github.com/repos/${repository}`;
   const headers = (accept) => ({ Authorization: `Bearer ${token}`, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'RadMage Finance watcher' });
   const listed = [];
   for (let page = 1; ; page += 1) {
-    const r = await fetchImpl(`${api}/releases?per_page=100&page=${page}`, { headers: headers('application/vnd.github+json') });
-    if (!r.ok) throw new Error(`GitHub API GET /releases answered ${r.status}`);
-    const batch = await r.json();
+    const batch = await readRetrying({ fetchImpl, url: `${api}/releases?per_page=100&page=${page}`, init: { headers: headers('application/vnd.github+json') }, sleep, what: 'GitHub API GET /releases' });
     listed.push(...batch);
     if (batch.length < 100) break;
   }
@@ -62,9 +61,7 @@ export async function readPublicationFacts({ token, repository, fetchImpl = fetc
   const asset = async (rel, name) => {
     const a = rel.assets.find((x) => x.name === name);
     if (!a) return null;
-    const r = await fetchImpl(a.url, { headers: headers('application/octet-stream') });
-    if (!r.ok) throw new Error(`GitHub API GET a release asset answered ${r.status}`);
-    return Buffer.from(await r.arrayBuffer());
+    return readRetrying({ fetchImpl, url: a.url, init: { headers: headers('application/octet-stream') }, read: async (r) => Buffer.from(await r.arrayBuffer()), sleep, what: 'GitHub API GET a release asset' });
   };
   const releases = [];
   for (const rel of data) {
@@ -77,10 +74,11 @@ export async function readPublicationFacts({ token, repository, fetchImpl = fetc
   const top = releases.find((r) => r.rel === newestRel);
   const assets = {};
   for (const name of top.assetNames) assets[name] = await asset(top.rel, name);
+  // A public file still unreadable after the retries counts as unreadable (null), as before (22.11).
   const publicJson = async (path) => {
+    const r = await retrying(() => request(fetchImpl, `${publicBase}${path}`, { cache: 'no-store', headers: { 'User-Agent': 'RadMage Finance watcher' } }, (res) => res.text()), { sleep });
     try {
-      const r = await fetchImpl(`${publicBase}${path}`, { cache: 'no-store', headers: { 'User-Agent': 'RadMage Finance watcher' } });
-      return r.ok ? JSON.parse(await r.text()) : null;
+      return r.ok ? JSON.parse(r.body) : null;
     } catch {
       return null;
     }
