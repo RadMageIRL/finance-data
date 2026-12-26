@@ -517,12 +517,35 @@ def compat_exception(manifest_bytes, pinned=(COMPAT_SNAPSHOT, COMPAT_MANIFEST_SH
     return isinstance(m, dict) and m.get("schema") == COMPAT_SCHEMA and isinstance(m.get("snapshot"), dict) and m["snapshot"].get("id") == pinned[0]
 
 
-def rule_file_problems(ck, st, files, store=None, pinned=(COMPAT_SNAPSHOT, COMPAT_MANIFEST_SHA256)):
-    """22.5 check 8 (second part): every registry copy hashes to the registry hash a window snapshot
-    names (and each such hash has its copy), the holiday copy and the notice file as 22.9 gives them,
-    NOTICE.txt equal to the named notice. For a manifest/3 the rule files are required, except for the
-    dataset of the 22.2 exception (amendment 1): for it this part passes when the artifact holds no
-    registry/ or notices/ file and no NOTICE.txt. `pinned` is given by the self-tests only."""
+def registry_accounts(ck, ctx, snaps):
+    """22.5 check 8 (amendment 5): what accounts for a registry copy, read from the window of check 5
+    (`ctx` and `snaps` as window_of leaves and returns them): the registry hashes its snapshots record
+    (run.registry_sha256), and the (path, SHA-256) pairs that rules.registry and rules.registry_versions
+    of the archived manifests naming one of its snapshots give. For a redeploy window_of has already
+    dropped the manifests generated after the target's (I37), so they are not read here.
+    reading: a manifest names the snapshot of its `snapshot` field, as in 17.6, not previous_snapshot."""
+    window = {x for x in snaps if x in ctx.snaps}
+    recorded = {(ctx.snaps[x].get("run") or {}).get("registry_sha256") for x in window}
+    named = set()
+    for _, m, err in ctx.arch_manifests:
+        if err or (m.get("snapshot") or {}).get("id") not in window:
+            continue
+        rules = m.get("rules") if isinstance(m.get("rules"), dict) else {}
+        for r in ck.rx_list([rules.get("registry")]) + ck.rx_list(rules.get("registry_versions")):
+            named.add((r.get("path"), r.get("sha256")))
+    return recorded, named
+
+
+def rule_file_problems(ck, st, files, store=None, pinned=(COMPAT_SNAPSHOT, COMPAT_MANIFEST_SHA256), accounts=None):
+    """22.5 check 8 (second part): every registry copy is accounted for by the window of check 5 (a
+    window snapshot records its SHA-256, or an archived manifest of a window snapshot names its path
+    with its SHA-256, amendment 5) and each hash a window snapshot records has its copy, the holiday
+    copy and the notice file as 22.9 gives them, NOTICE.txt equal to the named notice. `accounts` is
+    what registry_accounts gives; without it no archived manifest is read, so only the snapshots of
+    `files` account for a copy (the stricter result). For a manifest/3 the rule files are required,
+    except for the dataset of the 22.2 exception (amendment 1): for it this part passes when the
+    artifact holds no registry/ or notices/ file and no NOTICE.txt. `pinned` is given by the
+    self-tests only."""
     p = []
     try:
         m = ck.load_strict(files["manifest.json"])
@@ -543,10 +566,13 @@ def rule_file_problems(ck, st, files, store=None, pinned=(COMPAT_SNAPSHOT, COMPA
                 named_hashes.add((ck.load_strict(files[f]).get("run") or {}).get("registry_sha256"))
             except Exception:
                 pass
+    recorded, named_copies = accounts if accounts is not None else (named_hashes, set())
+    named_hashes |= recorded  # a hash that a snapshot of the window or of the artifact records needs its copy
     copies = {f: ck.sha256_hex(d) for f, d in files.items() if ck.RX_REGCOPY_PATH.fullmatch(f)}
     for f, h in sorted(copies.items()):
-        if h not in named_hashes and h != (rules.get("registry") or {}).get("sha256"):
-            p.append(f"econ/{f} hashes to {h[:16]}, which no window snapshot names")
+        if h not in recorded and (f, h) not in named_copies:
+            p.append(f"econ/{f} (sha256 {h[:16]}) is not accounted for by the window: no window snapshot records its hash and no archived manifest of a window snapshot names this path with this SHA-256 (22.5 check 8, amendment 5)"
+                     + ("" if accounts is not None else "; no window of the store was given, so no archived manifest was read"))
         _, cprob = ck.registry_copy_problems(st, files[f], h)
         if cprob:
             p.append(f"econ/{f} is not a valid canonical registry: {cprob[0]} (22.9)")
@@ -760,10 +786,11 @@ def run_publication(ck, st, target, store_dir, prev_dir=None):
     check("P4 closure and hashes over the artifact alone: every file the manifest and its snapshot name is present with its SHA-256, every content-addressed path is its address (12.3, 22.5 check 4)", closure_problems(ck, files))
 
     # P5
-    p, snaps_w = [], {}
+    p, snaps_w, accounts = [], {}, None
     if isinstance(man, dict) and ck.is_time(man.get("generated_at")):
         ctx2 = store_context(ck, st, store)
         snaps_w, wfiles = window_of(ck, ctx2, man if redeploy else ctx2.manifest)
+        accounts = registry_accounts(ck, ctx2, snaps_w)  # for P8 (amendment 5)
         need = set(wfiles) | {"manifest.json", "status/runs.json", "status/publications.json"}
         have = set(files) - {DEPLOY_LOG}
         p += [f"econ/{f} is in the window ({wfiles[f][2][0] if f in wfiles else 'manifest or status'}) but not in the artifact" for f in sorted(need - have)]
@@ -799,9 +826,9 @@ def run_publication(ck, st, target, store_dir, prev_dir=None):
         a_sha, a_n, a_b = artifact_sha(files)
         if newest.get("artifact") != {"files": a_n, "bytes": a_b, "sha256": a_sha}:
             p.append(f"the new entry's artifact {newest.get('artifact')} is not {{files {a_n}, bytes {a_b}, sha256 {a_sha[:16]}}} over the tree without status/deployments.json (22.3)")
-    p += rule_file_problems(ck, st, files, store)
+    p += rule_file_problems(ck, st, files, store, accounts=accounts)
     compat = compat_exception(files.get("manifest.json"))  # 22.5 check 8: the report says that the 22.2 exception was applied
-    check("P8 the deployment log extends the newest earlier release's log (its last post fixed, one new entry with post null and its artifact recomputed); every registry copy hashes to a registry a window snapshot names, the holiday copy and the notice file are as 22.9 gives them, NOTICE.txt equals the named notice (22.4, 22.5 check 8, 22.9)", p,
+    check("P8 the deployment log extends the newest earlier release's log (its last post fixed, one new entry with post null and its artifact recomputed); every registry copy is accounted for by the window (a window snapshot records its hash, or an archived manifest of a window snapshot names its path with its SHA-256; for a redeploy only manifests not later than the target's), every registry hash a window snapshot records has its copy, the holiday copy and the notice file are as 22.9 gives them, NOTICE.txt equals the named notice (22.4, 22.5 check 8, 22.9)", p,
           f"{len(art_log)} log entries; newest earlier release {prev_tag or 'none'}"
           + (f"; compatibility exception applied (22.2 amendment 1): manifest/3 dataset {COMPAT_SNAPSHOT} without rule files" if compat else ""))
 

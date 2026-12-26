@@ -265,6 +265,20 @@ describe('retention and budgets', () => {
     expect(liveWindow({ manifest: { ...manifest, generated_at: '2026-11-09T14:16:59Z' }, snapshots, manifests: [], pins: { pins: [] } }).kept[ids[2]]).toBe('window');
   });
 
+  it('keeps every rule file that a manifest of a kept snapshot names, and none that only a manifest of a dropped snapshot names (22.9)', () => {
+    const ids = ['20261001T141700Z', '20261101T141700Z', '20261113T141700Z'];
+    const snap = (id: string, previous: string | null) => ({ id, created_at: `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T14:17:00Z`, previous, series: {}, revisions: [], holds: [], frozen: [], run: { trigger: 'schedule' } });
+    const snapshots = { [ids[0]!]: { ...snap(ids[0]!, 'x') }, [ids[1]!]: snap(ids[1]!, ids[0]!), [ids[2]!]: snap(ids[2]!, ids[1]!) };
+    const ref = (path: string) => ({ path, sha256: 'a'.repeat(64) });
+    const manifest = (id: string, registry: string, versions: string[]) => ({ generated_at: snapshots[id]!.created_at, snapshot: { id }, previous_snapshot: null, series: {}, rules: { registry: ref(registry), holidays: ref(`${id}-holidays`), notice: ref(`${id}-notice`), registry_versions: versions.map(ref) } });
+    const manifests = [manifest(ids[0]!, 'older', ['oldest']), manifest(ids[1]!, 'current', ['older'])];
+    const newest = manifest(ids[2]!, 'current', []);
+    const w = liveWindow({ manifest: newest, snapshots, manifests: [...manifests, newest], pins: { pins: [] } });
+    expect(Object.keys(w.kept).sort()).toEqual([ids[1], ids[2]]);
+    const live = ['current', 'older', 'oldest', ...ids.flatMap((id) => [`${id}-holidays`, `${id}-notice`])];
+    expect(prunable(live, w)).toEqual([`${ids[0]}-holidays`, `${ids[0]}-notice`, 'oldest']);
+  });
+
   it('warns before either storage limit: 125 and 200 MB published, 25 and 40 MB of new archive in a month', () => {
     const m = (publishedBytes: number, archiveMonthBytes: number) => budgetAlerts({ publishedBytes, archiveMonthBytes, largestObject: 0, largestFile: 0, manifestBytes: 0 }, 0).map((a: { key: string; severity: string }) => [a.key, a.severity]);
     expect(m(124_999_999, 24_999_999)).toEqual([]);

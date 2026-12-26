@@ -435,3 +435,31 @@ describe('the publication workflow jobs (22.6)', () => {
     expect(keys(reportPlan({ openIssues: open, openKeys: new Set(['publication-verify-failed']), result: { failedAfterGates: false, v3: 'passed', person: true }, now: 'T' }))).toEqual([['close', 'publication-verify-failed']]);
   });
 });
+
+describe('a refused assembly reaches the report job (22.6, amendment 5)', () => {
+  it('raises publish-failed for every refusal after the gates, and nothing for a gate refusal, a no-op or no outcome', () => {
+    const raised = (outcome: string | null) => reportPlan({ openIssues: [], openKeys: new Set(), result: { failedAfterGates: failedAfterGates(outcome && { outcome, problems: [] }, true, null), v3: null, person: true }, now: 'T' }).map((a: Loose) => [a.action, a.key]);
+    for (const outcome of ['refused-v2', 'refused-d5', 'refused-deployed']) expect(raised(outcome), outcome).toEqual([['create', 'publish-failed']]);
+    for (const outcome of ['refused-gate', 'no-op', null]) expect(raised(outcome), String(outcome)).toEqual([]);
+  });
+
+  // The workflow lives in the finance-data repository, whose CI runs this test; Finance keeps a
+  // staging copy of it. Not defined where neither exists (the mutation pass's private copy, which
+  // counts a skipped test as a failure).
+  const workflow = ['.github/workflows/publish.yml', 'local/finance-data-staging/.github/workflows/publish.yml'].find((f) => existsSync(f));
+  if (workflow) it('passes only outcome.json of a failed assemble step on, under the name the report job downloads', () => {
+    const text = readFileSync(workflow, 'utf8').replace(/\r\n/g, '\n');
+    const job = (name: string) => text.split(/\n(?= {2}[a-z]+:\n)/).find((part) => part.startsWith(`  ${name}:\n`)) as string;
+    const uploads = job('assemble').split(/\n(?= {6}- )/).filter((step) => step.includes('actions/upload-artifact@'));
+    expect(uploads).toHaveLength(2);
+    const field = (step: string, key: string) => new RegExp(`^ +${key}: (.+)$`, 'm').exec(step)?.[1];
+    // An assembled or no-op run passes the whole folder; without a condition it needs success.
+    expect(uploads[0]).not.toMatch(/^ +if:/m);
+    expect(field(uploads[0]!, 'path')).toBe('${{ runner.temp }}/pub');
+    expect(field(uploads[1]!, 'if')).toBe("failure() && steps.assemble.outcome == 'failure'");
+    expect(field(uploads[1]!, 'path')).toBe('${{ runner.temp }}/pub/outcome.json');
+    expect(uploads.map((u) => field(u, 'name'))).toEqual(['publication', 'publication']);
+    expect(job('report')).toMatch(/download-artifact@[\s\S]*?name: publication\n/);
+    expect(job('report')).toMatch(/if: always\(\) && vars\.PUBLICATION_ENABLED == 'true'/);
+  });
+});

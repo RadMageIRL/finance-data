@@ -18,6 +18,11 @@ state store (local/research/p27/observe/state, read only; its .git is left out):
   artifact   econ/ and artifact.tar.gz of dataset b with A as the newest earlier release: the
              publication mode with no FAIL; then faults, each caught by the expected P checks.
   redeploy   a redeploy of a (entry 1, a verified pair) with B as the newest earlier release.
+  registry   22.5 check 8 as amended (amendment 5): a run of 2026-12-26, after which the window has lost
+             by date every snapshot that records registry v0.7 while the archived manifest of a window
+             snapshot still names its copy (passes); a copy nothing names, one named only from outside
+             the window, one named with another SHA-256, and one named only by a manifest later than a
+             redeploy's target (each refused by P8); a rollback manifest's own registry (passes).
   release    the release mode on B, with and without A; faults. The release history (22.7) on A and B.
   scenario   a fabricated appendix J folder (19 steps: steps.json, releases/, production/, store/)
              following the rows, with datasets made by cloning the accepted snapshot; then faults.
@@ -268,6 +273,39 @@ def mutate_store(src, dst, fn):
     return dst
 
 
+def prune(store, st8, keep=()):
+    """17.6 after a run (v08_run lists every registry of the archive and prunes nothing): restate the
+    live manifest's registry_versions as the versions its window snapshots record (9), then remove from
+    live/ every file outside the window but `keep`. Returns the manifest, its bytes and the window's ids."""
+    live, manifests = store / "root" / "live", store / "root" / "archive" / "manifests"
+    m = load_json(live / "manifest.json")
+    snaps, _ = CK.rx_window(CP.store_context(CK, st8, CP.Store(store)))
+    recorded = {load_json(store / "root" / "archive" / "files" / "snapshots" / f"{x}.json")["run"]["registry_sha256"] for x in snaps}
+    m["rules"]["registry_versions"] = [r for r in m["rules"]["registry_versions"] if r["sha256"] in recorded]
+    data = canon(m)
+    write(live / "manifest.json", data)
+    write(manifests / (CK.snapshot_id_of(CK.parse_utc(m["generated_at"])) + ".json"), data)
+    _, files = CK.rx_window(CP.store_context(CK, st8, CP.Store(store)))
+    for f in live_tree(store):
+        if f not in files and f != "manifest.json" and not f.startswith("status/") and f not in keep:
+            (live / f).unlink()
+    restate(store)
+    return m, data, set(snaps)
+
+
+def redeploy_tree(store, st8, m, data):
+    """22.3: the window of an archived manifest rebuilt from root/archive/, the status files as at C."""
+    _, wfiles = CP.window_of(CK, CP.store_context(CK, st8, CP.Store(store)), m)
+    tree = {}
+    for path in wfiles:
+        src = m["rules"]["notice"]["path"] if path == "NOTICE.txt" else path
+        tree[path] = (store / "root" / "archive" / "files" / src).read_bytes()
+    tree["manifest.json"] = data
+    for f in ("status/runs.json", "status/publications.json"):
+        tree[f] = (store / "root" / "live" / f).read_bytes()
+    return tree
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -472,13 +510,13 @@ def main():
     write(out / "artifact" / "noprefix.tar.gz", CP.build_targz(files_b, ""))
     jobs.append(("publication fault: entry names without econ/", R + ["--publication", out / "artifact" / "noprefix.tar.gz", "--state", store] + PR, {"P0"}, None, None))
 
-    def pf(name, want, store_fn=None, extra=None, **kw):
+    def pf(name, want, store_fn=None, extra=None, has=(), **kw):
         s = mutate_store(store, out / "pub-faults" / name / "store", store_fn) if store_fn else store
         t = live_tree(s)
         t.update(extra or {})
         ds = {"snapshot": dsb["snapshot"], "manifest_sha256": sha((s / "root" / "live" / "manifest.json").read_bytes())}
         f_, _ = build_artifact(t, log_a, ds, "2026-11-21T09:00:00Z", "pub-900-1", **kw)
-        jobs.append((f"publication fault: {name}", R + ["--publication", write_tree(f_, out / "pub-faults" / name / "artifact"), "--state", s] + PR, want, None, None))
+        jobs.append((f"publication fault: {name}", R + ["--publication", write_tree(f_, out / "pub-faults" / name / "artifact"), "--state", s] + PR, want, None, None, has))
 
     pf("planted-state-file", {"P1", "P2", "P5", "P9"}, extra={"state/alerts.json": (store / "state" / "alerts.json").read_bytes()})
     pf("file-without-extension", {"P1", "P2", "P5"}, extra={"objects/README": b"x"})
@@ -513,7 +551,7 @@ def main():
     def drop_regver(d):
         for r in load_json(d / "root" / "live" / "manifest.json")["rules"]["registry_versions"]:
             (d / "root" / "live" / r["path"]).unlink()
-    pf("registry-copy-missing", {"P4", "P5", "P8"}, store_fn=drop_regver)
+    pf("registry-copy-missing", {"P4", "P5", "P8"}, store_fn=drop_regver, has=[("FAIL P8 ", "but the artifact has no copy registry/econ-")])
     pf("log-does-not-extend-A", {"P8"}, log_override=lambda deps, new: {"schema": CK.DEPLOYMENTS_ID, "deployments": [dict(new, number=1, previous=None)]})
     pf("log-A-post-left-null", {"P8"}, prev_post=None)
     pf("log-new-entry-post-set", {"P8"}, log_override=lambda deps, new: {"schema": CK.DEPLOYMENTS_ID, "deployments": deps + [dict(new, verification=dict(new["verification"], post="passed"))]})
@@ -537,15 +575,7 @@ def main():
     s2 = mutate_store(store, out / "redeploy" / "store", lambda d: None)
     write(s2 / "state" / "deployments.json", canon(fixed(log_b, "failed")))
     restate(s2)
-    ctx = CP.store_context(CK, st8, CP.Store(s2))
-    _, wfiles = CP.window_of(CK, ctx, ma)
-    rtree = {}
-    for path in wfiles:
-        src = ma["rules"]["notice"]["path"] if path == "NOTICE.txt" else path
-        rtree[path] = (s2 / "root" / "archive" / "files" / src).read_bytes()
-    rtree["manifest.json"] = ba
-    for f in ("status/runs.json", "status/publications.json"):
-        rtree[f] = (s2 / "root" / "live" / f).read_bytes()
+    rtree = redeploy_tree(s2, st8, ma, ba)
     rf, _ = build_artifact(rtree, log_b, dsa, "2026-11-21T09:30:00Z", "pub-901-1", trig="redeploy", prev_post="failed")
     jobs.append(("publication mode, a redeploy of a verified pair", R + ["--publication", write_tree(rf, out / "redeploy" / "artifact"), "--state", s2, "--previous-release", rel_b], set(), None, out / "logs" / "publication-redeploy.log"))
     rf2, _ = build_artifact(rtree, log_b, dsa, "2026-11-21T09:30:00Z", "pub-901-1", trig="redeploy", prev_post="failed", commit="1" * 40)
@@ -602,6 +632,9 @@ def main():
     leaks = CP.hold_leaks(CK, {"snapshots/20261124T120000Z.json": canon(snapdoc), "objects/hold-effr-" + "c" * 16 + ".json": b"cand"})
     probes.append(("P10 a hold whose archive asset and candidate are in the artifact", len(leaks) == 2, leaks))
     probes.append(("P10 no leak without them", CP.hold_leaks(CK, {"snapshots/20261124T120000Z.json": canon(snapdoc)}) == [], []))
+
+    # --- the registry copies of the window (22.5 check 8, amendment 5) ---
+    registry_section(out, store, st8, edited, {"ma": ma, "ba": ba, "mb": mb, "log_a": log_a, "log_b": log_b, "rel_a": rel_a, "rel_b": rel_b}, R, V08, jobs, probes)
 
     # --- the 22.2 exception (amendment 1): one manifest/3 dataset published without rule files ---
     compat_section(out, st8, m3, jobs, probes)
@@ -688,6 +721,113 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'} {label}: FAIL ids {got}" + ("" if ok else f", expected {want}") + (f" [{summary}]" if summary else ""))
     print(f"SUMMARY {n_ok} PASS, {len(RESULTS) - n_ok} FAIL")
     return 0 if n_ok == len(RESULTS) else 1
+
+
+def registry_section(out, store, st8, edited, d, R, V08, jobs, probes):
+    """22.5 check 8 as amended (amendment 5). `store` holds the v0.7 snapshots of 2026-11-19 and 20 and
+    the v0.8 runs a (2026-11-21 04:17Z) and b (08:17Z), whose manifests name the v0.7 copy in
+    registry_versions; the v0.6 snapshot of 2026-11-19 is the archive's first, so it never leaves."""
+    base = out / "registry"
+    old = CK.registry_versions(st8)["v0.7"][0]
+    old_path = f"registry/econ-{old[:16]}.json"
+    regb = canon(edited)  # a valid registry of its own, recorded by no snapshot
+    reg_path = f"registry/econ-{sha(regb)[:16]}.json"
+    P8_PASS = [("PASS P8 ", "every registry copy is accounted for by the window")]
+
+    def refused(path):
+        return [("FAIL P8 ", f"econ/{path} (sha256 {path[14:30]}) is not accounted for by the window")]
+
+    def pub(label, name, s, want, has, tree=None, log=d["log_a"], rel=d["rel_a"], post="passed", run="pub-950-1", at="2026-12-31T12:00:00Z", **kw):
+        t = tree if tree is not None else live_tree(s)
+        ds = {"snapshot": CK.load_strict(t["manifest.json"])["snapshot"]["id"], "manifest_sha256": sha(t["manifest.json"])}
+        f_, _ = build_artifact(t, log, ds, at, run, prev_post=post, **kw)
+        jobs.append((f"registry copies: {label}", R + ["--publication", write_tree(f_, base / name / "artifact"), "--state", s, "--previous-release", rel], want, None, out / "logs" / f"registry-{name}.log", has))
+
+    def recorders(s, sub):
+        """The snapshots under `sub` that record the v0.7 registry (read directly, not by the rule)."""
+        return sorted(x.stem for x in (s / "root" / sub / "snapshots").glob("*.json") if load_json(x)["run"]["registry_sha256"] == old)
+
+    def probe(label, got, want):
+        probes.append((f"registry copies probe: {label}", got == want, [] if got == want else [f"got {got!r}, want {want!r}"]))
+
+    # 1. the case of 2026-12-26: 35 days before 06:17Z is 2026-11-21 06:17Z, so b stays and a and the v0.7 snapshots leave
+    exp = base / "expired" / "store"
+    copy_store(store, exp)
+    v08_run(exp, st8, d["mb"], "2026-12-26T06:17:00Z")
+    mz, _, ids = prune(exp, st8)
+    pub("the last snapshot recording a version left the window by date, an archived manifest of a window snapshot names its copy: passes", "expired", exp, set(), P8_PASS)
+    jobs.append(("registry copies: state mode on that store (the v0.8 checks asserted)", R + ["--state", exp], set(), V08, out / "logs" / "registry-expired-state.log"))
+    probe("case 1: the archive keeps the snapshots recording the version, live/ holds none", (len(recorders(exp, "archive/files")), recorders(exp, "live")), (3, []))
+    probe("case 1: all of them were created more than 35 days before the manifest",
+          all(CK.parse_utc(mz["generated_at"]) - CK.snapshot_time(x) > CK.dt.timedelta(days=35) for x in recorders(exp, "archive/files")), True)
+    probe("case 1: live/ holds the copy and the live manifest does not name it",
+          ((exp / "root" / "live" / old_path).is_file(), any(r["path"] == old_path for r in mz["rules"]["registry_versions"])), (True, False))
+    probe("case 1: b is in the window and a is not", (d["mb"]["snapshot"]["id"] in ids, d["ma"]["snapshot"]["id"] in ids), (True, False))
+    tree = live_tree(exp)
+
+    def unaccounted(problems):
+        return [x.split(" ")[0] for x in problems if "is not accounted for by the window" in x]
+    probe("without a store no archived manifest is read, so that copy is refused", unaccounted(CP.rule_file_problems(CK, st8, tree)), [f"econ/{old_path}"])
+    probe("with a store but no window given it is refused too", unaccounted(CP.rule_file_problems(CK, st8, tree, CP.Store(exp))), [f"econ/{old_path}"])
+    probe("without a store the copies that the artifact's own snapshots record pass", CP.rule_file_problems(CK, st8, live_tree(store)), [])
+
+    # 2. a registry copy that nothing names, with its archived copy, so that only the amended rule and the window refuse it
+    def plant(s, where):
+        for b in where:
+            write(s / "root" / b / reg_path, regb)
+    s = mutate_store(exp, base / "unreferenced" / "store", lambda x: plant(x, ("live", "archive/files")))
+    pub("a copy that no snapshot or manifest names, in live/: refused", "unreferenced", s, {"P5", "P8"}, refused(reg_path))
+    s = mutate_store(exp, base / "artifact-only" / "store", lambda x: plant(x, ("archive/files",)))
+    pub("a copy that no snapshot or manifest names, in the artifact alone: refused", "artifact-only", s, {"P2", "P5", "P8"}, refused(reg_path), tree=dict(live_tree(s), **{reg_path: regb}))
+
+    # 3. two runs at the end of December: b and a are outside the window, and with them every manifest naming the copy
+    def later(x, keep=()):
+        m1, _ = v08_run(x, st8, d["mb"], "2026-12-30T00:17:00Z")
+        m1, _, _ = prune(x, st8)
+        v08_run(x, st8, m1, "2026-12-31T00:17:00Z")
+        return prune(x, st8, keep)
+    s = base / "outside-pruned" / "store"
+    copy_store(store, s)
+    later(s)
+    probe("case 3: the archived manifests a and b name the copy, and pruning removed it from live/",
+          (sorted(x.stem for x in (s / "root" / "archive" / "manifests").glob("*.json") if any(r["path"] == old_path for r in (load_json(x).get("rules") or {}).get("registry_versions", []))),
+           (s / "root" / "live" / old_path).is_file()), ([d["ma"]["snapshot"]["id"], d["mb"]["snapshot"]["id"]], False))
+    pub("no manifest of a window snapshot names the copy any more and it left live/: passes", "outside-pruned", s, set(), P8_PASS)
+    s = base / "outside" / "store"
+    copy_store(store, s)
+    later(s, keep=(old_path,))
+    pub("a copy named only by archived manifests of snapshots outside the window: refused", "outside", s, {"P5", "P8"}, refused(old_path))
+
+    # 4. the one manifest of a window snapshot naming the path gives another SHA-256: the window (by path) keeps the file, check 8 refuses it
+    def other_sha(x):
+        f = x / "root" / "archive" / "manifests" / f"{d['mb']['snapshot']['id']}.json"
+        m = load_json(f)
+        for r in m["rules"]["registry_versions"]:
+            if r["path"] == old_path:
+                r["sha256"] = old[:16] + "0" * 48
+        write(f, canon(m))
+    s = mutate_store(exp, base / "other-sha" / "store", other_sha)
+    pub("an archived manifest that gives the path with another SHA-256: refused", "other-sha", s, {"P8"}, refused(old_path))
+
+    # 5. a rollback to a by a run with an edited registry: its manifest alone names that copy
+    def rolled_back(m):
+        m.update(previous_snapshot=d["mb"]["snapshot"]["id"],
+                 rollback={"from": d["mb"]["snapshot"]["id"], "to": d["ma"]["snapshot"]["id"], "at": m["generated_at"], "reason": "A test of the rule files.", "locked": []})
+    rb = base / "rollback" / "store"
+    copy_store(store, rb)
+    v08_run(rb, st8, d["ma"], "2026-11-21T12:17:00Z", new_snapshot=False, run_reg=edited, mutate=rolled_back)
+    restate(rb)
+    pub("a rollback manifest's own registry, which no snapshot records: passes", "rollback", rb, set(), P8_PASS, log=d["log_b"], rel=d["rel_b"], at="2026-11-21T13:00:00Z")
+    again = {"trig": "redeploy", "log": d["log_b"], "rel": d["rel_b"], "at": "2026-11-21T13:00:00Z", "post": "failed"}
+    rt = redeploy_tree(rb, st8, d["ma"], d["ba"])
+    pub("a redeploy of a, older than the rollback manifest: passes without that copy", "redeploy", rb, set(), P8_PASS, tree=rt, **again)
+    pub("a redeploy of a with the copy that only the later manifest names: refused", "redeploy-later", rb, {"P2", "P5", "P8"}, refused(reg_path), tree=dict(rt, **{reg_path: regb}), **again)
+
+    # 6. a window snapshot's registry without its copy, although a manifest accounts for nothing here
+    cur = sha(canon(st8.registry))
+    got = CP.rule_file_problems(CK, st8, {k: v for k, v in tree.items() if k != f"registry/econ-{cur[:16]}.json"}, CP.Store(exp), accounts=({cur}, set()))
+    probe("a window snapshot's registry hash without its copy is refused", [x for x in got if "has no copy" in x],
+          [f"a window snapshot names registry {cur[:16]} but the artifact has no copy registry/econ-{cur[:16]}.json"])
 
 
 def compat_section(out, st8, m3, jobs, probes):
