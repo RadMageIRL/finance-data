@@ -143,6 +143,16 @@ jobs:
           name: publication
           path: ${{ runner.temp }}/pub
           retention-days: 7
+      # A refusal passes its outcome alone to the report job, which raises publish-failed (22.6,
+      # amendment 5). The refused files are never uploaded: this repository's artifacts are public.
+      - name: Pass a refusal's outcome to the report job
+        if: failure() && steps.assemble.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publication
+          path: ${{ runner.temp }}/pub/outcome.json
+          if-no-files-found: warn
+          retention-days: 7
 
   release:
     needs: assemble
